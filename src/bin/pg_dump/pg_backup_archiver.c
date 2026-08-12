@@ -58,7 +58,6 @@ static ArchiveHandle *_allocAH(const char *FileSpec, const ArchiveFormat fmt,
 							   DataDirSyncMethod sync_method);
 static void _getObjectDescription(PQExpBuffer buf, const TocEntry *te);
 static void _printTocEntry(ArchiveHandle *AH, TocEntry *te, const char *pfx);
-static void _doSetFixedOutputState(ArchiveHandle *AH);
 static void _doSetSessionAuth(ArchiveHandle *AH, const char *user);
 static void _reconnectToDB(ArchiveHandle *AH, const char *dbname);
 static void _becomeUser(ArchiveHandle *AH, const char *user);
@@ -459,8 +458,6 @@ RestoreArchive(Archive *AHX)
 	if (ropt->filename || ropt->compression_spec.algorithm != PG_COMPRESSION_NONE)
 		SetOutput(AH, ropt->filename, ropt->compression_spec);
 
-	ahprintf(AH, "--\n-- PostgreSQL database dump\n--\n\n");
-
 	/*
 	 * If generating plain-text output, enter restricted mode to block any
 	 * unexpected psql meta-commands.  A malicious source might try to inject
@@ -472,15 +469,6 @@ RestoreArchive(Archive *AHX)
 	if (ropt->restrict_key)
 		ahprintf(AH, "\\restrict %s\n\n", ropt->restrict_key);
 
-	if (AH->archiveRemoteVersion)
-		ahprintf(AH, "-- Dumped from database version %s\n",
-				 AH->archiveRemoteVersion);
-	if (AH->archiveDumpVersion)
-		ahprintf(AH, "-- Dumped by pg_dump version %s\n",
-				 AH->archiveDumpVersion);
-
-	ahprintf(AH, "\n");
-
 	if (AH->public.verbose)
 		dumpTimestamp(AH, "Started on", AH->createDate);
 
@@ -491,11 +479,6 @@ RestoreArchive(Archive *AHX)
 		else
 			ahprintf(AH, "BEGIN;\n\n");
 	}
-
-	/*
-	 * Establish important parameter values right away.
-	 */
-	_doSetFixedOutputState(AH);
 
 	AH->stage = STAGE_PROCESSING;
 
@@ -809,8 +792,6 @@ RestoreArchive(Archive *AHX)
 
 	if (AH->public.verbose)
 		dumpTimestamp(AH, "Completed on", time(NULL));
-
-	ahprintf(AH, "--\n-- PostgreSQL database dump complete\n--\n\n");
 
 	/*
 	 * If generating plain-text output, exit restricted mode at the very end
@@ -3412,72 +3393,6 @@ _tocEntryIsACL(TocEntry *te)
 }
 
 /*
- * Issue SET commands for parameters that we want to have set the same way
- * at all times during execution of a restore script.
- */
-static void
-_doSetFixedOutputState(ArchiveHandle *AH)
-{
-	RestoreOptions *ropt = AH->public.ropt;
-
-	/*
-	 * Disable timeouts to allow for slow commands, idle parallel workers, etc
-	 */
-	ahprintf(AH, "SET statement_timeout = 0;\n");
-	ahprintf(AH, "SET lock_timeout = 0;\n");
-	ahprintf(AH, "SET idle_in_transaction_session_timeout = 0;\n");
-	ahprintf(AH, "SET transaction_timeout = 0;\n");
-
-	/* Select the correct character set encoding */
-	ahprintf(AH, "SET client_encoding = '%s';\n",
-			 pg_encoding_to_char(AH->public.encoding));
-
-	/* Select the correct string literal syntax */
-	ahprintf(AH, "SET standard_conforming_strings = %s;\n",
-			 AH->public.std_strings ? "on" : "off");
-
-	/* Select the role to be used during restore */
-	if (ropt && ropt->use_role)
-		ahprintf(AH, "SET ROLE %s;\n", fmtId(ropt->use_role));
-
-	/* Select the dump-time search_path */
-	if (AH->public.searchpath)
-		ahprintf(AH, "%s", AH->public.searchpath);
-
-	/* Make sure function checking is disabled */
-	ahprintf(AH, "SET check_function_bodies = false;\n");
-
-	/* Ensure that all valid XML data will be accepted */
-	ahprintf(AH, "SET xmloption = content;\n");
-
-	/* Avoid annoying notices etc */
-	ahprintf(AH, "SET client_min_messages = warning;\n");
-	if (!AH->public.std_strings)
-		ahprintf(AH, "SET escape_string_warning = off;\n");
-
-	/* Adjust row-security state */
-	if (ropt && ropt->enable_row_security)
-		ahprintf(AH, "SET row_security = on;\n");
-	else
-		ahprintf(AH, "SET row_security = off;\n");
-
-	/*
-	 * In --transaction-size mode, we should always be in a transaction when
-	 * we begin to restore objects.
-	 */
-	if (ropt && ropt->txn_size > 0)
-	{
-		if (AH->connection)
-			StartTransaction(&AH->public);
-		else
-			ahprintf(AH, "\nBEGIN;\n");
-		AH->txnCount = 0;
-	}
-
-	ahprintf(AH, "\n");
-}
-
-/*
  * Issue a SET SESSION AUTHORIZATION command.  Caller is responsible
  * for updating state if appropriate.  If user is NULL or an empty string,
  * the specification DEFAULT will be used.
@@ -3566,9 +3481,6 @@ _reconnectToDB(ArchiveHandle *AH, const char *dbname)
 
 	free(AH->currTablespace);
 	AH->currTablespace = NULL;
-
-	/* re-establish fixed state */
-	_doSetFixedOutputState(AH);
 }
 
 /*
@@ -3938,51 +3850,8 @@ _printTocEntry(ArchiveHandle *AH, TocEntry *te, const char *pfx)
 	/* Emit header comment for item */
 	if (!AH->noTocComments)
 	{
-		char	   *sanitized_name;
-		char	   *sanitized_schema;
-		char	   *sanitized_owner;
-
-		ahprintf(AH, "--\n");
-		if (AH->public.verbose)
-		{
-			ahprintf(AH, "-- TOC entry %d (class %u OID %u)\n",
-					 te->dumpId, te->catalogId.tableoid, te->catalogId.oid);
-			if (te->nDeps > 0)
-			{
-				int			i;
-
-				ahprintf(AH, "-- Dependencies:");
-				for (i = 0; i < te->nDeps; i++)
-					ahprintf(AH, " %d", te->dependencies[i]);
-				ahprintf(AH, "\n");
-			}
-		}
-
-		sanitized_name = sanitize_line(te->tag, false);
-		sanitized_schema = sanitize_line(te->namespace, true);
-		sanitized_owner = sanitize_line(ropt->noOwner ? NULL : te->owner, true);
-
-		ahprintf(AH, "-- %sName: %s; Type: %s; Schema: %s; Owner: %s",
-				 pfx, sanitized_name, te->desc, sanitized_schema,
-				 sanitized_owner);
-
-		free(sanitized_name);
-		free(sanitized_schema);
-		free(sanitized_owner);
-
-		if (te->tablespace && strlen(te->tablespace) > 0 && !ropt->noTablespace)
-		{
-			char	   *sanitized_tablespace;
-
-			sanitized_tablespace = sanitize_line(te->tablespace, false);
-			ahprintf(AH, "; Tablespace: %s", sanitized_tablespace);
-			free(sanitized_tablespace);
-		}
-		ahprintf(AH, "\n");
-
-		if (AH->PrintExtraTocPtr != NULL)
-			AH->PrintExtraTocPtr(AH, te);
-		ahprintf(AH, "--\n\n");
+		/* WebAssembly build: TOC comments are never wanted; the whole
+		 * emission path has been removed so the output stays clean. */
 	}
 
 	/*
@@ -4600,9 +4469,6 @@ restore_toc_entries_postfork(ArchiveHandle *AH, TocEntry *pending_list)
 	 */
 	ConnectDatabaseAhx((Archive *) AH, &ropt->cparams, true);
 
-	/* re-establish fixed state */
-	_doSetFixedOutputState(AH);
-
 	/*
 	 * Make sure there is no work left due to, say, circular dependencies, or
 	 * some other pathological condition.  If so, do it in the single parent
@@ -5216,11 +5082,6 @@ CloneArchive(ArchiveHandle *AH)
 	 * parameters used for the original connection.
 	 */
 	ConnectDatabaseAhx((Archive *) clone, &clone->public.ropt->cparams, true);
-
-	/* re-establish fixed state */
-	if (AH->mode == archModeRead)
-		_doSetFixedOutputState(clone);
-	/* in write case, setupDumpWorker will fix up connection state */
 
 	/* Let the format-specific code have a chance too */
 	clone->ClonePtr(clone);

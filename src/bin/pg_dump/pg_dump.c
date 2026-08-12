@@ -71,6 +71,28 @@
 #include "pg_dump.h"
 #include "storage/block.h"
 
+/*
+ * Fixed options of the pg_dump_run() build (schema-only plain text):
+ * as macros, the compiler drops every unreachable path before LTO runs.
+ */
+#define PGD_DUMP_DATA			false	/* --no-data */
+#define PGD_DUMP_SCHEMA			true	/* schema is always dumped */
+#define PGD_DUMP_STATISTICS		false	/* --no-statistics */
+#define PGD_SEQUENCE_DATA		false	/* --no-data */
+#define PGD_BINARY_UPGRADE		false	/* no binary-upgrade mode */
+#define PGD_OUTPUT_LOs			false	/* --no-blobs */
+#define PGD_CREATE_DB			false	/* no --create */
+#define PGD_NO_COMMENTS			true	/* --no-comments */
+#define PGD_ACLS_SKIP			true	/* --no-privileges */
+#define PGD_NO_SECURITY_LABELS	true	/* --no-security-labels */
+#define PGD_NO_OWNER			true	/* --no-owner */
+#define PGD_NO_TABLE_AM			true	/* --no-table-access-method */
+#define PGD_NO_TABLESPACES		true	/* --no-tablespaces */
+#define PGD_NO_PUBLICATIONS		true	/* --no-publications */
+#define PGD_NO_SUBSCRIPTIONS	true	/* --no-subscriptions */
+#define PGD_NO_POLICIES			true	/* --no-policies */
+#define PGD_NO_TOAST_COMPRESSION true	/* --no-toast-compression */
+
 typedef struct
 {
 	Oid			roleoid;		/* role's OID */
@@ -408,6 +430,370 @@ static void setupDumpWorker(Archive *AH);
 static TableInfo *getRootTableInfo(const TableInfo *tbinfo);
 static bool forcePartitionRootLoad(const TableInfo *tbinfo);
 static void read_dump_filters(const char *filename, DumpOptions *dopt);
+static void pg_dump_core(Archive *fout, DumpOptions *dopt,
+						 const char *filename,
+						 pg_compress_specification compression_spec,
+						 int plainText, const char *targetSchema);
+static char *stripSchemaQualifiers(const char *def, const char *schema);
+
+/* set by pg_dump_core: schema whose qualifier must never reach the output */
+static const char *g_target_schema = NULL;
+
+/*
+ * dumpQualifiedId - like fmtQualifiedId(), but for ids that are already
+ * quoted/fully formatted (function signatures, operator names).
+ */
+static const char *
+dumpQualifiedId(const char *schema, const char *id)
+{
+	static __thread PQExpBuffer buf = NULL;
+
+	if (buf == NULL)
+		buf = createPQExpBuffer();
+	else
+		resetPQExpBuffer(buf);
+
+	if (schema && schema[0] != '\0')
+		appendPQExpBuffer(buf, "%s.", fmtId(schema));
+	appendPQExpBufferStr(buf, id);
+
+	return buf->data;
+}
+
+/*
+ * stripSchemaQualifiers - remove "<schema>." (quoted or not) from
+ * server-generated definitions (pg_get_indexdef, pg_get_triggerdef,
+ * pg_get_ruledef and pg_get_statisticsobjdef always qualify).
+ */
+static char *
+stripSchemaQualifiers(const char *def, const char *schema)
+{
+	char	   *quoted = psprintf("\"%s\".", schema);
+	char	   *bare = psprintf("%s.", schema);
+	char	   *result = pg_strdup(def);
+	char	   *match;
+	size_t		qlen = strlen(quoted);
+	size_t		blen = strlen(bare);
+
+	while ((match = strstr(result, quoted)) != NULL)
+		memmove(match, match + qlen, strlen(match + qlen) + 1);
+
+	while ((match = strstr(result, bare)) != NULL)
+		memmove(match, match + blen, strlen(match + blen) + 1);
+
+	free(quoted);
+	free(bare);
+
+	return result;
+}
+
+
+/*
+ * pg_dump_core - the functional part of pg_dump, shared by the CLI
+ * main() and the WebAssembly entry point pg_dump_run().
+ */
+static void
+pg_dump_core(Archive *fout, DumpOptions *dopt, const char *filename,
+			 pg_compress_specification compression_spec, int plainText,
+			 const char *targetSchema)
+{
+	TableInfo  *tblinfo;
+	int			numTables;
+	DumpableObject **dobjs;
+	int			numObjs;
+	DumpableObject *boundaryObjs;
+	RestoreOptions *ropt;
+	int			i;
+
+	/*
+	 * On hot standbys, never try to dump unlogged table data, since it will
+	 * just throw an error.
+	 */
+	if (fout->isStandby)
+		dopt->no_unlogged_table_data = true;
+
+	/*
+	 * Find the last built-in OID, if needed (prior to 8.1)
+	 *
+	 * With 8.1 and above, we can just use FirstNormalObjectId - 1.
+	 */
+	g_last_builtin_oid = FirstNormalObjectId - 1;
+
+	pg_log_info("last built-in OID is %u", g_last_builtin_oid);
+
+	/* Expand schema selection patterns into OID lists */
+	if (schema_include_patterns.head != NULL)
+	{
+		expand_schema_name_patterns(fout, &schema_include_patterns,
+									&schema_include_oids,
+									strict_names);
+		if (schema_include_oids.head == NULL)
+			pg_fatal("no matching schemas were found");
+	}
+	expand_schema_name_patterns(fout, &schema_exclude_patterns,
+								&schema_exclude_oids,
+								false);
+	/* non-matching exclusion patterns aren't an error */
+
+	/* Expand table selection patterns into OID lists */
+	expand_table_name_patterns(fout, &table_include_patterns,
+							   &table_include_oids,
+							   strict_names, false);
+	expand_table_name_patterns(fout, &table_include_patterns_and_children,
+							   &table_include_oids,
+							   strict_names, true);
+	if ((table_include_patterns.head != NULL ||
+		 table_include_patterns_and_children.head != NULL) &&
+		table_include_oids.head == NULL)
+		pg_fatal("no matching tables were found");
+
+	expand_table_name_patterns(fout, &table_exclude_patterns,
+							   &table_exclude_oids,
+							   false, false);
+	expand_table_name_patterns(fout, &table_exclude_patterns_and_children,
+							   &table_exclude_oids,
+							   false, true);
+
+	expand_table_name_patterns(fout, &tabledata_exclude_patterns,
+							   &tabledata_exclude_oids,
+							   false, false);
+	expand_table_name_patterns(fout, &tabledata_exclude_patterns_and_children,
+							   &tabledata_exclude_oids,
+							   false, true);
+
+	expand_foreign_server_name_patterns(fout, &foreign_servers_include_patterns,
+										&foreign_servers_include_oids);
+
+	/* non-matching exclusion patterns aren't an error */
+
+	/* Expand extension selection patterns into OID lists */
+	if (extension_include_patterns.head != NULL)
+	{
+		expand_extension_name_patterns(fout, &extension_include_patterns,
+									   &extension_include_oids,
+									   strict_names);
+		if (extension_include_oids.head == NULL)
+			pg_fatal("no matching extensions were found");
+	}
+	expand_extension_name_patterns(fout, &extension_exclude_patterns,
+								   &extension_exclude_oids,
+								   false);
+	/* non-matching exclusion patterns aren't an error */
+
+	/* no data dumps in this build: PGD_DUMP_DATA is false */
+	if (dopt->include_everything && PGD_DUMP_DATA && !dopt->dontOutputLOs)
+		dopt->outputLOs = true;
+
+	/*
+	 * Collect role names so we can map object owner OIDs to names.
+	 */
+	collectRoleNames(fout);
+
+	/*
+	 * Now scan the database and create DumpableObject structs for all the
+	 * objects we intend to dump.
+	 */
+	tblinfo = getSchemaData(fout, &numTables);
+
+	if (PGD_DUMP_DATA)
+	{
+		getTableData(dopt, tblinfo, numTables, 0);
+		buildMatViewRefreshDependencies(fout);
+		if (!dopt->dumpSchema)
+			getTableDataFKConstraints();
+	}
+
+	if (!PGD_DUMP_DATA && PGD_SEQUENCE_DATA)
+		getTableData(dopt, tblinfo, numTables, RELKIND_SEQUENCE);
+
+	if (PGD_OUTPUT_LOs || PGD_BINARY_UPGRADE)
+		getLOs(fout);
+
+	/*
+	 * Collect dependency data to assist in ordering the objects.
+	 */
+	getDependencies(fout);
+
+	/* collect ACLs, comments, and security labels, if wanted */
+	if (!PGD_ACLS_SKIP)
+		getAdditionalACLs(fout);
+	if (!PGD_NO_COMMENTS)
+		collectComments(fout);
+	if (!PGD_NO_SECURITY_LABELS)
+		collectSecLabels(fout);
+
+	if (PGD_BINARY_UPGRADE)
+		collectBinaryUpgradeClassOids(fout);
+
+	/* Collect sequence information. */
+	collectSequences(fout);
+
+	/* Lastly, create dummy objects to represent the section boundaries */
+	boundaryObjs = createBoundaryObjects();
+
+	/* Get pointers to all the known DumpableObjects */
+	getDumpableObjects(&dobjs, &numObjs);
+
+	/*
+	 * Empty the target schema's namespace name (fmtQualifiedDumpable()
+	 * skips empty names) and strip its qualifier from server-generated
+	 * definitions.  The schema itself is the container, not part of the
+	 * output: its own entry is dropped and no CREATE SCHEMA is emitted.
+	 */
+	if (targetSchema != NULL)
+	{
+		g_target_schema = targetSchema;
+
+		for (i = 0; i < numObjs; i++)
+		{
+			if (dobjs[i]->objType == DO_NAMESPACE &&
+				strcmp(dobjs[i]->name, targetSchema) == 0)
+			{
+				dobjs[i]->name = pg_strdup("");
+				dobjs[i]->dump = 0;
+				break;
+			}
+		}
+
+		for (i = 0; i < numObjs; i++)
+		{
+			switch (dobjs[i]->objType)
+			{
+				case DO_INDEX:
+					{
+						IndxInfo   *indx = (IndxInfo *) dobjs[i];
+						char	   *newdef;
+
+						newdef = stripSchemaQualifiers(indx->indexdef,
+													   targetSchema);
+						pg_free(indx->indexdef);
+						indx->indexdef = newdef;
+					}
+					break;
+				case DO_TRIGGER:
+					{
+						TriggerInfo *tginfo = (TriggerInfo *) dobjs[i];
+						char	   *newdef;
+
+						newdef = stripSchemaQualifiers(tginfo->tgdef,
+													   targetSchema);
+						pg_free(tginfo->tgdef);
+						tginfo->tgdef = newdef;
+					}
+					break;
+				default:
+					break;
+			}
+		}
+	}
+
+	/*
+	 * Add dummy dependencies to enforce the dump section ordering.
+	 */
+	addBoundaryDependencies(dobjs, numObjs, boundaryObjs);
+
+	/*
+	 * Sort the objects into a safe dump order (no forward references).
+	 *
+	 * We rely on dependency information to help us determine a safe order, so
+	 * the initial sort is mostly for cosmetic purposes: we sort by name to
+	 * ensure that logically identical schemas will dump identically.
+	 */
+	sortDumpableObjectsByTypeName(dobjs, numObjs);
+
+	sortDumpableObjects(dobjs, numObjs,
+						boundaryObjs[0].dumpId, boundaryObjs[1].dumpId);
+
+	/*
+	 * Create archive TOC entries for all the objects to be dumped, in a safe
+	 * order.
+	 */
+
+	/*
+	 * First the special entries for ENCODING, STDSTRINGS, and SEARCHPATH.
+	 */
+	dumpEncoding(fout);
+	dumpStdStrings(fout);
+	dumpSearchPath(fout);
+
+	/* The database items are always next, unless we don't want them at all */
+	if (PGD_CREATE_DB)
+		dumpDatabase(fout);
+
+	/* Now the rearrangeable objects. */
+	for (i = 0; i < numObjs; i++)
+		dumpDumpableObject(fout, dobjs[i]);
+
+	/*
+	 * Set up options info to ensure we dump what we want.
+	 */
+	ropt = NewRestoreOptions();
+	ropt->filename = filename;
+
+	/* if you change this list, see dumpOptionsFromRestoreOptions */
+	ropt->cparams.dbname = dopt->cparams.dbname ? pg_strdup(dopt->cparams.dbname) : NULL;
+	ropt->cparams.pgport = dopt->cparams.pgport ? pg_strdup(dopt->cparams.pgport) : NULL;
+	ropt->cparams.pghost = dopt->cparams.pghost ? pg_strdup(dopt->cparams.pghost) : NULL;
+	ropt->cparams.username = dopt->cparams.username ? pg_strdup(dopt->cparams.username) : NULL;
+	ropt->cparams.promptPassword = dopt->cparams.promptPassword;
+	ropt->dropSchema = dopt->outputClean;
+	ropt->dumpData = dopt->dumpData;
+	ropt->dumpSchema = dopt->dumpSchema;
+	ropt->dumpStatistics = dopt->dumpStatistics;
+	ropt->if_exists = dopt->if_exists;
+	ropt->column_inserts = dopt->column_inserts;
+	ropt->dumpSections = dopt->dumpSections;
+	ropt->aclsSkip = dopt->aclsSkip;
+	ropt->superuser = dopt->outputSuperuser;
+	ropt->createDB = dopt->outputCreateDB;
+	ropt->noOwner = dopt->outputNoOwner;
+	ropt->noTableAm = dopt->outputNoTableAm;
+	ropt->noTablespace = dopt->outputNoTablespaces;
+	ropt->disable_triggers = dopt->disable_triggers;
+	ropt->use_setsessauth = dopt->use_setsessauth;
+	ropt->disable_dollar_quoting = dopt->disable_dollar_quoting;
+	ropt->dump_inserts = dopt->dump_inserts;
+	ropt->no_comments = dopt->no_comments;
+	ropt->no_policies = dopt->no_policies;
+	ropt->no_publications = dopt->no_publications;
+	ropt->no_security_labels = dopt->no_security_labels;
+	ropt->no_subscriptions = dopt->no_subscriptions;
+	ropt->lockWaitTimeout = dopt->lockWaitTimeout;
+	ropt->include_everything = dopt->include_everything;
+	ropt->enable_row_security = dopt->enable_row_security;
+	ropt->sequence_data = dopt->sequence_data;
+	ropt->binary_upgrade = dopt->binary_upgrade;
+	ropt->restrict_key = dopt->restrict_key ? pg_strdup(dopt->restrict_key) : NULL;
+
+	ropt->compression_spec = compression_spec;
+
+	ropt->suppressDumpWarnings = true;	/* We've already shown them */
+
+	SetArchiveOptions(fout, dopt, ropt);
+
+	/* Mark which entries should be output */
+	ProcessArchiveRestoreOptions(fout);
+
+	/*
+	 * The archive's TOC entries are now marked as to which ones will actually
+	 * be output, so we can set up their dependency lists properly. This isn't
+	 * necessary for plain-text output, though.
+	 */
+	if (!plainText)
+		BuildArchiveDependencies(fout);
+
+	/*
+	 * And finally we can do the actual output.
+	 *
+	 * Note: for non-plain-text output formats, the output file is written
+	 * inside CloseArchive().  This is, um, bizarre; but not worth changing
+	 * right now.
+	 */
+	if (plainText)
+		RestoreArchive(fout);
+
+	CloseArchive(fout);
+}
 
 
 int
@@ -1002,261 +1388,113 @@ main(int argc, char **argv)
 	setup_connection(fout, dumpencoding, dumpsnapshot, use_role);
 
 	/*
-	 * On hot standbys, never try to dump unlogged table data, since it will
-	 * just throw an error.
+	 * Run the dump itself.  The connection and the archive are already set
+	 * up; everything else is shared with pg_dump_run().
 	 */
-	if (fout->isStandby)
-		dopt.no_unlogged_table_data = true;
-
-	/*
-	 * Find the last built-in OID, if needed (prior to 8.1)
-	 *
-	 * With 8.1 and above, we can just use FirstNormalObjectId - 1.
-	 */
-	g_last_builtin_oid = FirstNormalObjectId - 1;
-
-	pg_log_info("last built-in OID is %u", g_last_builtin_oid);
-
-	/* Expand schema selection patterns into OID lists */
-	if (schema_include_patterns.head != NULL)
-	{
-		expand_schema_name_patterns(fout, &schema_include_patterns,
-									&schema_include_oids,
-									strict_names);
-		if (schema_include_oids.head == NULL)
-			pg_fatal("no matching schemas were found");
-	}
-	expand_schema_name_patterns(fout, &schema_exclude_patterns,
-								&schema_exclude_oids,
-								false);
-	/* non-matching exclusion patterns aren't an error */
-
-	/* Expand table selection patterns into OID lists */
-	expand_table_name_patterns(fout, &table_include_patterns,
-							   &table_include_oids,
-							   strict_names, false);
-	expand_table_name_patterns(fout, &table_include_patterns_and_children,
-							   &table_include_oids,
-							   strict_names, true);
-	if ((table_include_patterns.head != NULL ||
-		 table_include_patterns_and_children.head != NULL) &&
-		table_include_oids.head == NULL)
-		pg_fatal("no matching tables were found");
-
-	expand_table_name_patterns(fout, &table_exclude_patterns,
-							   &table_exclude_oids,
-							   false, false);
-	expand_table_name_patterns(fout, &table_exclude_patterns_and_children,
-							   &table_exclude_oids,
-							   false, true);
-
-	expand_table_name_patterns(fout, &tabledata_exclude_patterns,
-							   &tabledata_exclude_oids,
-							   false, false);
-	expand_table_name_patterns(fout, &tabledata_exclude_patterns_and_children,
-							   &tabledata_exclude_oids,
-							   false, true);
-
-	expand_foreign_server_name_patterns(fout, &foreign_servers_include_patterns,
-										&foreign_servers_include_oids);
-
-	/* non-matching exclusion patterns aren't an error */
-
-	/* Expand extension selection patterns into OID lists */
-	if (extension_include_patterns.head != NULL)
-	{
-		expand_extension_name_patterns(fout, &extension_include_patterns,
-									   &extension_include_oids,
-									   strict_names);
-		if (extension_include_oids.head == NULL)
-			pg_fatal("no matching extensions were found");
-	}
-	expand_extension_name_patterns(fout, &extension_exclude_patterns,
-								   &extension_exclude_oids,
-								   false);
-	/* non-matching exclusion patterns aren't an error */
-
-	/*
-	 * Dumping LOs is the default for dumps where an inclusion switch is not
-	 * used (an "include everything" dump).  -B can be used to exclude LOs
-	 * from those dumps.  -b can be used to include LOs even when an inclusion
-	 * switch is used.
-	 *
-	 * -s means "schema only" and LOs are data, not schema, so we never
-	 * include LOs when -s is used.
-	 */
-	if (dopt.include_everything && dopt.dumpData && !dopt.dontOutputLOs)
-		dopt.outputLOs = true;
-
-	/*
-	 * Collect role names so we can map object owner OIDs to names.
-	 */
-	collectRoleNames(fout);
-
-	/*
-	 * Now scan the database and create DumpableObject structs for all the
-	 * objects we intend to dump.
-	 */
-	tblinfo = getSchemaData(fout, &numTables);
-
-	if (dopt.dumpData)
-	{
-		getTableData(&dopt, tblinfo, numTables, 0);
-		buildMatViewRefreshDependencies(fout);
-		if (!dopt.dumpSchema)
-			getTableDataFKConstraints();
-	}
-
-	if (!dopt.dumpData && dopt.sequence_data)
-		getTableData(&dopt, tblinfo, numTables, RELKIND_SEQUENCE);
-
-	/*
-	 * In binary-upgrade mode, we do not have to worry about the actual LO
-	 * data or the associated metadata that resides in the pg_largeobject and
-	 * pg_largeobject_metadata tables, respectively.
-	 *
-	 * However, we do need to collect LO information as there may be comments
-	 * or other information on LOs that we do need to dump out.
-	 */
-	if (dopt.outputLOs || dopt.binary_upgrade)
-		getLOs(fout);
-
-	/*
-	 * Collect dependency data to assist in ordering the objects.
-	 */
-	getDependencies(fout);
-
-	/*
-	 * Collect ACLs, comments, and security labels, if wanted.
-	 */
-	if (!dopt.aclsSkip)
-		getAdditionalACLs(fout);
-	if (!dopt.no_comments)
-		collectComments(fout);
-	if (!dopt.no_security_labels)
-		collectSecLabels(fout);
-
-	/* For binary upgrade mode, collect required pg_class information. */
-	if (dopt.binary_upgrade)
-		collectBinaryUpgradeClassOids(fout);
-
-	/* Collect sequence information. */
-	collectSequences(fout);
-
-	/* Lastly, create dummy objects to represent the section boundaries */
-	boundaryObjs = createBoundaryObjects();
-
-	/* Get pointers to all the known DumpableObjects */
-	getDumpableObjects(&dobjs, &numObjs);
-
-	/*
-	 * Add dummy dependencies to enforce the dump section ordering.
-	 */
-	addBoundaryDependencies(dobjs, numObjs, boundaryObjs);
-
-	/*
-	 * Sort the objects into a safe dump order (no forward references).
-	 *
-	 * We rely on dependency information to help us determine a safe order, so
-	 * the initial sort is mostly for cosmetic purposes: we sort by name to
-	 * ensure that logically identical schemas will dump identically.
-	 */
-	sortDumpableObjectsByTypeName(dobjs, numObjs);
-
-	sortDumpableObjects(dobjs, numObjs,
-						boundaryObjs[0].dumpId, boundaryObjs[1].dumpId);
-
-	/*
-	 * Create archive TOC entries for all the objects to be dumped, in a safe
-	 * order.
-	 */
-
-	/*
-	 * First the special entries for ENCODING, STDSTRINGS, and SEARCHPATH.
-	 */
-	dumpEncoding(fout);
-	dumpStdStrings(fout);
-	dumpSearchPath(fout);
-
-	/* The database items are always next, unless we don't want them at all */
-	if (dopt.outputCreateDB)
-		dumpDatabase(fout);
-
-	/* Now the rearrangeable objects. */
-	for (i = 0; i < numObjs; i++)
-		dumpDumpableObject(fout, dobjs[i]);
-
-	/*
-	 * Set up options info to ensure we dump what we want.
-	 */
-	ropt = NewRestoreOptions();
-	ropt->filename = filename;
-
-	/* if you change this list, see dumpOptionsFromRestoreOptions */
-	ropt->cparams.dbname = dopt.cparams.dbname ? pg_strdup(dopt.cparams.dbname) : NULL;
-	ropt->cparams.pgport = dopt.cparams.pgport ? pg_strdup(dopt.cparams.pgport) : NULL;
-	ropt->cparams.pghost = dopt.cparams.pghost ? pg_strdup(dopt.cparams.pghost) : NULL;
-	ropt->cparams.username = dopt.cparams.username ? pg_strdup(dopt.cparams.username) : NULL;
-	ropt->cparams.promptPassword = dopt.cparams.promptPassword;
-	ropt->dropSchema = dopt.outputClean;
-	ropt->dumpData = dopt.dumpData;
-	ropt->dumpSchema = dopt.dumpSchema;
-	ropt->dumpStatistics = dopt.dumpStatistics;
-	ropt->if_exists = dopt.if_exists;
-	ropt->column_inserts = dopt.column_inserts;
-	ropt->dumpSections = dopt.dumpSections;
-	ropt->aclsSkip = dopt.aclsSkip;
-	ropt->superuser = dopt.outputSuperuser;
-	ropt->createDB = dopt.outputCreateDB;
-	ropt->noOwner = dopt.outputNoOwner;
-	ropt->noTableAm = dopt.outputNoTableAm;
-	ropt->noTablespace = dopt.outputNoTablespaces;
-	ropt->disable_triggers = dopt.disable_triggers;
-	ropt->use_setsessauth = dopt.use_setsessauth;
-	ropt->disable_dollar_quoting = dopt.disable_dollar_quoting;
-	ropt->dump_inserts = dopt.dump_inserts;
-	ropt->no_comments = dopt.no_comments;
-	ropt->no_policies = dopt.no_policies;
-	ropt->no_publications = dopt.no_publications;
-	ropt->no_security_labels = dopt.no_security_labels;
-	ropt->no_subscriptions = dopt.no_subscriptions;
-	ropt->lockWaitTimeout = dopt.lockWaitTimeout;
-	ropt->include_everything = dopt.include_everything;
-	ropt->enable_row_security = dopt.enable_row_security;
-	ropt->sequence_data = dopt.sequence_data;
-	ropt->binary_upgrade = dopt.binary_upgrade;
-	ropt->restrict_key = dopt.restrict_key ? pg_strdup(dopt.restrict_key) : NULL;
-
-	ropt->compression_spec = compression_spec;
-
-	ropt->suppressDumpWarnings = true;	/* We've already shown them */
-
-	SetArchiveOptions(fout, &dopt, ropt);
-
-	/* Mark which entries should be output */
-	ProcessArchiveRestoreOptions(fout);
-
-	/*
-	 * The archive's TOC entries are now marked as to which ones will actually
-	 * be output, so we can set up their dependency lists properly. This isn't
-	 * necessary for plain-text output, though.
-	 */
-	if (!plainText)
-		BuildArchiveDependencies(fout);
-
-	/*
-	 * And finally we can do the actual output.
-	 *
-	 * Note: for non-plain-text output formats, the output file is written
-	 * inside CloseArchive().  This is, um, bizarre; but not worth changing
-	 * right now.
-	 */
-	if (plainText)
-		RestoreArchive(fout);
-
-	CloseArchive(fout);
+	pg_dump_core(fout, &dopt, filename, compression_spec, plainText, NULL);
 
 	exit_nicely(0);
+}
+
+/*
+ * pg_dump_run - WebAssembly entry point: schema-only plain-text output
+ * of a single schema, with the fixed PGD_* options.  The password is
+ * passed directly, without relying on PGPASSWORD.
+ */
+int
+pg_dump_run(const char *host, int port, const char *username,
+			const char *password, const char *dbname, const char *schema)
+{
+	static DumpOptions dopt;
+	Archive    *fout;
+	pg_compress_specification compression_spec = {0};
+	ArchiveFormat archiveFormat = archNull;
+	ArchiveMode archiveMode = archModeWrite;
+	const char *dumpencoding = NULL;
+	const char *dumpsnapshot = NULL;
+	char	   *use_role = NULL;
+	int			numWorkers = 1;
+
+	progname = "pg_dump";
+
+	pg_logging_init(progname);
+	pg_logging_set_level(PG_LOG_WARNING);
+
+	InitDumpOptions(&dopt);
+
+	/* fixed options (compile-time constants, see PGD_* macros) */
+	dopt.dumpData = PGD_DUMP_DATA;
+	dopt.dumpSchema = PGD_DUMP_SCHEMA;
+	dopt.dumpStatistics = PGD_DUMP_STATISTICS;
+	dopt.no_comments = PGD_NO_COMMENTS;
+	dopt.outputNoOwner = PGD_NO_OWNER;
+	dopt.aclsSkip = PGD_ACLS_SKIP;
+	dopt.outputNoTableAm = PGD_NO_TABLE_AM;
+	dopt.outputNoTablespaces = PGD_NO_TABLESPACES;
+	dopt.no_security_labels = PGD_NO_SECURITY_LABELS;
+	dopt.no_publications = PGD_NO_PUBLICATIONS;
+	dopt.no_subscriptions = PGD_NO_SUBSCRIPTIONS;
+	dopt.no_policies = PGD_NO_POLICIES;
+	dopt.no_toast_compression = PGD_NO_TOAST_COMPRESSION;
+	dopt.sequence_data = PGD_SEQUENCE_DATA;
+	dopt.binary_upgrade = PGD_BINARY_UPGRADE;
+	dopt.outputCreateDB = PGD_CREATE_DB;
+	strict_names = true;
+
+	/* connection parameters */
+	dopt.cparams.pghost = pg_strdup(host);
+	dopt.cparams.pgport = pg_strdup(psprintf("%d", port));
+	dopt.cparams.username = pg_strdup(username);
+	dopt.cparams.dbname = pg_strdup(dbname);
+	dopt.cparams.promptPassword = TRI_NO;
+
+	/* target schema */
+	if (schema != NULL && schema[0] != '\0')
+	{
+		simple_string_list_append(&schema_include_patterns, (char *) schema);
+		dopt.include_everything = false;
+	}
+
+	/* compression: none (the only option supported in the wasm build) */
+	compression_spec.algorithm = PG_COMPRESSION_NONE;
+
+	fout = CreateArchive(NULL, archiveFormat, compression_spec, dosync,
+						 archiveMode, setupDumpWorker,
+						 DATA_DIR_SYNC_METHOD_FSYNC);
+	SetArchiveOptions(fout, &dopt, NULL);
+
+	fout->verbose = false;
+	fout->minRemoteVersion = 90200;
+	fout->maxRemoteVersion = (PG_VERSION_NUM / 100) * 100 + 99;
+	fout->numWorkers = numWorkers;
+
+	/* pass the password directly, without relying on PGPASSWORD */
+	((ArchiveHandle *) fout)->savedPassword = pg_strdup(password);
+	ConnectDatabaseAhx(fout, &dopt.cparams, false);
+	setup_connection(fout, dumpencoding, dumpsnapshot, use_role);
+
+	/* target schema: on the search_path, most server text is unqualified */
+	if (schema != NULL && schema[0] != '\0')
+	{
+		PQExpBuffer buf = createPQExpBuffer();
+
+		appendPQExpBuffer(buf, "SET search_path = %s", fmtId(schema));
+		PQclear(PQexec(((ArchiveHandle *) fout)->connection, buf->data));
+		destroyPQExpBuffer(buf);
+	}
+
+	/* plain text is the only output format in the wasm build */
+	pg_dump_core(fout, &dopt, NULL, compression_spec, 1, schema);
+
+	/* the exit-time close hook is not used in the wasm build */
+	{
+		ArchiveHandle *AH = (ArchiveHandle *) fout;
+
+		if (AH->connection)
+			PQfinish(AH->connection);
+	}
+
+	return 0;
 }
 
 
@@ -4151,7 +4389,7 @@ getPolicies(Archive *fout, TableInfo tblinfo[], int numTables)
 		return;
 
 	/* Skip if --no-policies was specified */
-	if (dopt->no_policies)
+	if (PGD_NO_POLICIES)
 		return;
 
 	query = createPQExpBuffer();
@@ -4436,7 +4674,7 @@ getPublications(Archive *fout)
 	int			i,
 				ntups;
 
-	if (dopt->no_publications || fout->remoteVersion < 100000)
+	if (PGD_NO_PUBLICATIONS || fout->remoteVersion < 100000)
 		return;
 
 	query = createPQExpBuffer();
@@ -4636,7 +4874,7 @@ getPublicationNamespaces(Archive *fout)
 				j,
 				ntups;
 
-	if (dopt->no_publications || fout->remoteVersion < 150000)
+	if (PGD_NO_PUBLICATIONS || fout->remoteVersion < 150000)
 		return;
 
 	query = createPQExpBuffer();
@@ -4718,7 +4956,7 @@ getPublicationTables(Archive *fout, TableInfo tblinfo[], int numTables)
 				j,
 				ntups;
 
-	if (dopt->no_publications || fout->remoteVersion < 100000)
+	if (PGD_NO_PUBLICATIONS || fout->remoteVersion < 100000)
 		return;
 
 	query = createPQExpBuffer();
@@ -5000,7 +5238,7 @@ getSubscriptions(Archive *fout)
 	int			i,
 				ntups;
 
-	if (dopt->no_subscriptions || fout->remoteVersion < 100000)
+	if (PGD_NO_SUBSCRIPTIONS || fout->remoteVersion < 100000)
 		return;
 
 	if (!is_superuser(fout))
@@ -5184,7 +5422,7 @@ getSubscriptionTables(Archive *fout)
 	int			ntups;
 	Oid			last_srsubid = InvalidOid;
 
-	if (dopt->no_subscriptions || !dopt->binary_upgrade ||
+	if (PGD_NO_SUBSCRIPTIONS || !dopt->binary_upgrade ||
 		fout->remoteVersion < 170000)
 		return;
 
@@ -6944,7 +7182,7 @@ getRelationStatistics(Archive *fout, DumpableObject *rel, int32 relpages,
 					  int32 relallfrozen, char relkind,
 					  char **indAttNames, int nindAttNames)
 {
-	if (!fout->dopt->dumpStatistics)
+	if (!PGD_DUMP_STATISTICS)
 		return NULL;
 
 	if ((relkind == RELKIND_RELATION) ||
@@ -7624,7 +7862,7 @@ getPartitioningInfo(Archive *fout)
 	if (fout->remoteVersion < 110000)
 		return;
 	/* needn't bother if not dumping data */
-	if (!fout->dopt->dumpData)
+	if (!PGD_DUMP_DATA)
 		return;
 
 	query = createPQExpBuffer();
@@ -10706,7 +10944,7 @@ dumpCommentExtended(Archive *fout, const char *type,
 	int			ncomments;
 
 	/* do nothing, if --no-comments is supplied */
-	if (dopt->no_comments)
+	if (PGD_NO_COMMENTS)
 		return;
 
 	/* Comments are schema not data ... except LO comments are data */
@@ -11226,7 +11464,7 @@ dumpTableComment(Archive *fout, const TableInfo *tbinfo,
 	PQExpBuffer tag;
 
 	/* do nothing, if --no-comments is supplied */
-	if (dopt->no_comments)
+	if (PGD_NO_COMMENTS)
 		return;
 
 	/* Comments are SCHEMA not data */
@@ -11492,10 +11730,12 @@ dumpDumpableObject(Archive *fout, DumpableObject *dobj)
 	switch (dobj->objType)
 	{
 		case DO_NAMESPACE:
-			dumpNamespace(fout, (const NamespaceInfo *) dobj);
+// rheactor-pg-dump: the schema is the container, not part of the output
+//			dumpNamespace(fout, (const NamespaceInfo *) dobj);
 			break;
 		case DO_EXTENSION:
-			dumpExtension(fout, (const ExtensionInfo *) dobj);
+// rheactor-pg-dump: unreachable with the fixed options
+//			dumpExtension(fout, (const ExtensionInfo *) dobj);
 			break;
 		case DO_TYPE:
 			dumpType(fout, (const TypeInfo *) dobj);
@@ -11513,7 +11753,8 @@ dumpDumpableObject(Archive *fout, DumpableObject *dobj)
 			dumpOpr(fout, (const OprInfo *) dobj);
 			break;
 		case DO_ACCESS_METHOD:
-			dumpAccessMethod(fout, (const AccessMethodInfo *) dobj);
+// rheactor-pg-dump: unreachable with the fixed options
+//			dumpAccessMethod(fout, (const AccessMethodInfo *) dobj);
 			break;
 		case DO_OPCLASS:
 			dumpOpclass(fout, (const OpclassInfo *) dobj);
@@ -11546,7 +11787,8 @@ dumpDumpableObject(Archive *fout, DumpableObject *dobj)
 			dumpStatisticsExt(fout, (const StatsExtInfo *) dobj);
 			break;
 		case DO_REFRESH_MATVIEW:
-			refreshMatViewData(fout, (const TableDataInfo *) dobj);
+// rheactor-pg-dump: unreachable with the fixed options
+//			refreshMatViewData(fout, (const TableDataInfo *) dobj);
 			break;
 		case DO_RULE:
 			dumpRule(fout, (const RuleInfo *) dobj);
@@ -11555,7 +11797,8 @@ dumpDumpableObject(Archive *fout, DumpableObject *dobj)
 			dumpTrigger(fout, (const TriggerInfo *) dobj);
 			break;
 		case DO_EVENT_TRIGGER:
-			dumpEventTrigger(fout, (const EventTriggerInfo *) dobj);
+// rheactor-pg-dump: unreachable with the fixed options
+//			dumpEventTrigger(fout, (const EventTriggerInfo *) dobj);
 			break;
 		case DO_CONSTRAINT:
 			dumpConstraint(fout, (const ConstraintInfo *) dobj);
@@ -11564,19 +11807,23 @@ dumpDumpableObject(Archive *fout, DumpableObject *dobj)
 			dumpConstraint(fout, (const ConstraintInfo *) dobj);
 			break;
 		case DO_PROCLANG:
-			dumpProcLang(fout, (const ProcLangInfo *) dobj);
+// rheactor-pg-dump: unreachable with the fixed options
+//			dumpProcLang(fout, (const ProcLangInfo *) dobj);
 			break;
 		case DO_CAST:
-			dumpCast(fout, (const CastInfo *) dobj);
+// rheactor-pg-dump: unreachable with the fixed options
+//			dumpCast(fout, (const CastInfo *) dobj);
 			break;
 		case DO_TRANSFORM:
 			dumpTransform(fout, (const TransformInfo *) dobj);
 			break;
 		case DO_SEQUENCE_SET:
-			dumpSequenceData(fout, (const TableDataInfo *) dobj);
+// rheactor-pg-dump: unreachable with the fixed options
+//			dumpSequenceData(fout, (const TableDataInfo *) dobj);
 			break;
 		case DO_TABLE_DATA:
-			dumpTableData(fout, (const TableDataInfo *) dobj);
+// rheactor-pg-dump: unreachable with the fixed options
+//			dumpTableData(fout, (const TableDataInfo *) dobj);
 			break;
 		case DO_DUMMY_TYPE:
 			/* table rowtypes and array types are never dumped separately */
@@ -11594,71 +11841,83 @@ dumpDumpableObject(Archive *fout, DumpableObject *dobj)
 			dumpTSConfig(fout, (const TSConfigInfo *) dobj);
 			break;
 		case DO_FDW:
-			dumpForeignDataWrapper(fout, (const FdwInfo *) dobj);
+// rheactor-pg-dump: unreachable with the fixed options
+//			dumpForeignDataWrapper(fout, (const FdwInfo *) dobj);
 			break;
 		case DO_FOREIGN_SERVER:
-			dumpForeignServer(fout, (const ForeignServerInfo *) dobj);
+// rheactor-pg-dump: unreachable with the fixed options
+//			dumpForeignServer(fout, (const ForeignServerInfo *) dobj);
 			break;
 		case DO_DEFAULT_ACL:
-			dumpDefaultACL(fout, (const DefaultACLInfo *) dobj);
+// rheactor-pg-dump: unreachable with the fixed options
+//			dumpDefaultACL(fout, (const DefaultACLInfo *) dobj);
 			break;
 		case DO_LARGE_OBJECT:
-			dumpLO(fout, (const LoInfo *) dobj);
+// rheactor-pg-dump: unreachable with the fixed options
+//			dumpLO(fout, (const LoInfo *) dobj);
 			break;
 		case DO_LARGE_OBJECT_DATA:
-			if (dobj->dump & DUMP_COMPONENT_DATA)
-			{
-				LoInfo	   *loinfo;
-				TocEntry   *te;
-
-				loinfo = (LoInfo *) findObjectByDumpId(dobj->dependencies[0]);
-				if (loinfo == NULL)
-					pg_fatal("missing metadata for large objects \"%s\"",
-							 dobj->name);
-
-				te = ArchiveEntry(fout, dobj->catId, dobj->dumpId,
-								  ARCHIVE_OPTS(.tag = dobj->name,
-											   .owner = loinfo->rolname,
-											   .description = "BLOBS",
-											   .section = SECTION_DATA,
-											   .deps = dobj->dependencies,
-											   .nDeps = dobj->nDeps,
-											   .dumpFn = dumpLOs,
-											   .dumpArg = loinfo));
-
-				/*
-				 * Set the TocEntry's dataLength in case we are doing a
-				 * parallel dump and want to order dump jobs by table size.
-				 * (We need some size estimate for every TocEntry with a
-				 * DataDumper function.)  We don't currently have any cheap
-				 * way to estimate the size of LOs, but fortunately it doesn't
-				 * matter too much as long as we get large batches of LOs
-				 * processed reasonably early.  Assume 8K per blob.
-				 */
-				te->dataLength = loinfo->numlos * (pgoff_t) 8192;
-			}
+// rheactor-pg-dump: unreachable with the fixed options
+//			if (dobj->dump & DUMP_COMPONENT_DATA)
+//			{
+//				LoInfo	   *loinfo;
+//				TocEntry   *te;
+//
+//				loinfo = (LoInfo *) findObjectByDumpId(dobj->dependencies[0]);
+//				if (loinfo == NULL)
+//					pg_fatal("missing metadata for large objects \"%s\"",
+//							 dobj->name);
+//
+//				te = ArchiveEntry(fout, dobj->catId, dobj->dumpId,
+//								  ARCHIVE_OPTS(.tag = dobj->name,
+//											   .owner = loinfo->rolname,
+//											   .description = "BLOBS",
+//											   .section = SECTION_DATA,
+//											   .deps = dobj->dependencies,
+//											   .nDeps = dobj->nDeps,
+//											   .dumpFn = dumpLOs,
+//											   .dumpArg = loinfo));
+//
+//				/*
+//				 * Set the TocEntry's dataLength in case we are doing a
+//				 * parallel dump and want to order dump jobs by table size.
+//				 * (We need some size estimate for every TocEntry with a
+//				 * DataDumper function.)  We don't currently have any cheap
+//				 * way to estimate the size of LOs, but fortunately it doesn't
+//				 * matter too much as long as we get large batches of LOs
+//				 * processed reasonably early.  Assume 8K per blob.
+//				 */
+//				te->dataLength = loinfo->numlos * (pgoff_t) 8192;
+//			}
 			break;
 		case DO_POLICY:
-			dumpPolicy(fout, (const PolicyInfo *) dobj);
+// rheactor-pg-dump: unreachable with the fixed options
+//			dumpPolicy(fout, (const PolicyInfo *) dobj);
 			break;
 		case DO_PUBLICATION:
-			dumpPublication(fout, (const PublicationInfo *) dobj);
+// rheactor-pg-dump: unreachable with the fixed options
+//			dumpPublication(fout, (const PublicationInfo *) dobj);
 			break;
 		case DO_PUBLICATION_REL:
-			dumpPublicationTable(fout, (const PublicationRelInfo *) dobj);
+// rheactor-pg-dump: unreachable with the fixed options
+//			dumpPublicationTable(fout, (const PublicationRelInfo *) dobj);
 			break;
 		case DO_PUBLICATION_TABLE_IN_SCHEMA:
-			dumpPublicationNamespace(fout,
-									 (const PublicationSchemaInfo *) dobj);
+// rheactor-pg-dump: unreachable with the fixed options
+//			dumpPublicationNamespace(fout,
+//									 (const PublicationSchemaInfo *) dobj);
 			break;
 		case DO_SUBSCRIPTION:
-			dumpSubscription(fout, (const SubscriptionInfo *) dobj);
+// rheactor-pg-dump: unreachable with the fixed options
+//			dumpSubscription(fout, (const SubscriptionInfo *) dobj);
 			break;
 		case DO_SUBSCRIPTION_REL:
-			dumpSubscriptionTable(fout, (const SubRelInfo *) dobj);
+// rheactor-pg-dump: unreachable with the fixed options
+//			dumpSubscriptionTable(fout, (const SubRelInfo *) dobj);
 			break;
 		case DO_REL_STATS:
-			dumpRelationStats(fout, (const RelStatsInfo *) dobj);
+// rheactor-pg-dump: unreachable with the fixed options
+//			dumpRelationStats(fout, (const RelStatsInfo *) dobj);
 			break;
 		case DO_PRE_DATA_BOUNDARY:
 		case DO_POST_DATA_BOUNDARY:
@@ -12964,7 +13223,7 @@ dumpCompositeTypeColComments(Archive *fout, const TypeInfo *tyinfo,
 	int			i_attisdropped;
 
 	/* do nothing, if --no-comments is supplied */
-	if (fout->dopt->no_comments)
+	if (PGD_NO_COMMENTS)
 		return;
 
 	/* Search for comments associated with type's pg_class OID */
@@ -13469,9 +13728,8 @@ dumpFunc(Archive *fout, const FuncInfo *finfo)
 
 	funcsig_tag = format_function_signature(fout, finfo, false);
 
-	qual_funcsig = psprintf("%s.%s",
-							fmtId(finfo->dobj.namespace->dobj.name),
-							funcsig);
+	qual_funcsig = pg_strdup(dumpQualifiedId(finfo->dobj.namespace->dobj.name,
+										   funcsig));
 
 	if (prokind[0] == PROKIND_PROCEDURE)
 		keyword = "PROCEDURE";
@@ -13481,11 +13739,11 @@ dumpFunc(Archive *fout, const FuncInfo *finfo)
 	appendPQExpBuffer(delqry, "DROP %s %s;\n",
 					  keyword, qual_funcsig);
 
-	appendPQExpBuffer(q, "CREATE %s %s.%s",
+	appendPQExpBuffer(q, "CREATE %s %s",
 					  keyword,
-					  fmtId(finfo->dobj.namespace->dobj.name),
-					  funcfullsig ? funcfullsig :
-					  funcsig);
+					  dumpQualifiedId(finfo->dobj.namespace->dobj.name,
+									 funcfullsig ? funcfullsig :
+									 funcsig));
 
 	if (prokind[0] == PROKIND_PROCEDURE)
 		 /* no result type to output */ ;
@@ -13849,8 +14107,9 @@ dumpTransform(Archive *fout, const TransformInfo *transform)
 			 * Always qualify the function name (format_function_signature
 			 * won't qualify it).
 			 */
-			appendPQExpBuffer(defqry, "FROM SQL WITH FUNCTION %s.%s",
-							  fmtId(fromsqlFuncInfo->dobj.namespace->dobj.name), fsig);
+			appendPQExpBuffer(defqry, "FROM SQL WITH FUNCTION %s",
+							  dumpQualifiedId(fromsqlFuncInfo->dobj.namespace->dobj.name,
+											 fsig));
 			free(fsig);
 		}
 		else
@@ -13870,8 +14129,9 @@ dumpTransform(Archive *fout, const TransformInfo *transform)
 			 * Always qualify the function name (format_function_signature
 			 * won't qualify it).
 			 */
-			appendPQExpBuffer(defqry, "TO SQL WITH FUNCTION %s.%s",
-							  fmtId(tosqlFuncInfo->dobj.namespace->dobj.name), fsig);
+			appendPQExpBuffer(defqry, "TO SQL WITH FUNCTION %s",
+							  dumpQualifiedId(tosqlFuncInfo->dobj.namespace->dobj.name,
+											 fsig));
 			free(fsig);
 		}
 		else
@@ -14090,13 +14350,14 @@ dumpOpr(Archive *fout, const OprInfo *oprinfo)
 		free(oprregproc);
 	}
 
-	appendPQExpBuffer(delq, "DROP OPERATOR %s.%s;\n",
-					  fmtId(oprinfo->dobj.namespace->dobj.name),
-					  oprid->data);
+	appendPQExpBuffer(delq, "DROP OPERATOR %s;\n",
+					  dumpQualifiedId(oprinfo->dobj.namespace->dobj.name,
+									 oprid->data));
 
-	appendPQExpBuffer(q, "CREATE OPERATOR %s.%s (\n%s\n);\n",
-					  fmtId(oprinfo->dobj.namespace->dobj.name),
-					  oprinfo->dobj.name, details->data);
+	appendPQExpBuffer(q, "CREATE OPERATOR %s (\n%s\n);\n",
+					  dumpQualifiedId(oprinfo->dobj.namespace->dobj.name,
+									 oprinfo->dobj.name),
+					  details->data);
 
 	if (dopt->binary_upgrade)
 		binary_upgrade_extension_member(q, &oprinfo->dobj,
@@ -14195,9 +14456,9 @@ getFormattedOperatorName(const char *oproid)
 		return NULL;
 	}
 
-	return psprintf("OPERATOR(%s.%s)",
-					fmtId(oprInfo->dobj.namespace->dobj.name),
-					oprInfo->dobj.name);
+	return psprintf("OPERATOR(%s)",
+					dumpQualifiedId(oprInfo->dobj.namespace->dobj.name,
+								   oprInfo->dobj.name));
 }
 
 /*
@@ -14400,7 +14661,10 @@ dumpOpclass(Archive *fout, const OpclassInfo *opcinfo)
 	if (strlen(opcfamilyname) > 0)
 	{
 		appendPQExpBufferStr(q, " FAMILY ");
-		appendPQExpBuffer(q, "%s.", fmtId(opcfamilynsp));
+// rheactor-pg-dump: never qualify the target schema
+		if (g_target_schema == NULL ||
+			strcmp(opcfamilynsp, g_target_schema) != 0)
+			appendPQExpBuffer(q, "%s.", fmtId(opcfamilynsp));
 		appendPQExpBufferStr(q, fmtId(opcfamilyname));
 	}
 	appendPQExpBufferStr(q, " AS\n    ");
@@ -15475,13 +15739,14 @@ dumpAgg(Archive *fout, const AggInfo *agginfo)
 					 agginfo->aggfn.dobj.name);
 	}
 
-	appendPQExpBuffer(delq, "DROP AGGREGATE %s.%s;\n",
-					  fmtId(agginfo->aggfn.dobj.namespace->dobj.name),
-					  aggsig);
+	appendPQExpBuffer(delq, "DROP AGGREGATE %s;\n",
+					  dumpQualifiedId(agginfo->aggfn.dobj.namespace->dobj.name,
+									 aggsig));
 
-	appendPQExpBuffer(q, "CREATE AGGREGATE %s.%s (\n%s\n);\n",
-					  fmtId(agginfo->aggfn.dobj.namespace->dobj.name),
-					  aggfullsig ? aggfullsig : aggsig, details->data);
+	appendPQExpBuffer(q, "CREATE AGGREGATE %s (\n%s\n);\n",
+					  dumpQualifiedId(agginfo->aggfn.dobj.namespace->dobj.name,
+									 aggfullsig ? aggfullsig : aggsig),
+					  details->data);
 
 	if (dopt->binary_upgrade)
 		binary_upgrade_extension_member(q, &agginfo->aggfn.dobj,
@@ -16138,7 +16403,7 @@ dumpDefaultACL(Archive *fout, const DefaultACLInfo *daclinfo)
 	const char *type;
 
 	/* Do nothing if not dumping schema, or if we're skipping ACLs */
-	if (!dopt->dumpSchema || dopt->aclsSkip)
+	if (!PGD_DUMP_SCHEMA || PGD_ACLS_SKIP)
 		return;
 
 	q = createPQExpBuffer();
@@ -16237,7 +16502,7 @@ dumpACL(Archive *fout, DumpId objDumpId, DumpId altDumpId,
 	PQExpBuffer sql;
 
 	/* Do nothing if ACL dump is not enabled */
-	if (dopt->aclsSkip)
+	if (PGD_ACLS_SKIP)
 		return InvalidDumpId;
 
 	/* --data-only skips ACLs *except* large object ACLs */
@@ -16361,7 +16626,7 @@ dumpSecLabel(Archive *fout, const char *type, const char *name,
 	PQExpBuffer query;
 
 	/* do nothing, if --no-security-labels is supplied */
-	if (dopt->no_security_labels)
+	if (PGD_NO_SECURITY_LABELS)
 		return;
 
 	/*
@@ -16440,7 +16705,7 @@ dumpTableSecLabel(Archive *fout, const TableInfo *tbinfo, const char *reltypenam
 	PQExpBuffer target;
 
 	/* do nothing, if --no-security-labels is supplied */
-	if (dopt->no_security_labels)
+	if (PGD_NO_SECURITY_LABELS)
 		return;
 
 	/* SecLabel are SCHEMA not data */
@@ -17843,7 +18108,7 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 	 * Dump comments for not-null constraints that aren't to be dumped
 	 * separately (those are processed by collectComments/dumpComment).
 	 */
-	if (!fout->dopt->no_comments && dopt->dumpSchema &&
+	if (!PGD_NO_COMMENTS && dopt->dumpSchema &&
 		fout->remoteVersion >= 180000)
 	{
 		PQExpBuffer comment = NULL;
@@ -18304,6 +18569,10 @@ dumpStatisticsExt(Archive *fout, const StatsExtInfo *statsextinfo)
 
 	stxdef = PQgetvalue(res, 0, 0);
 
+// rheactor-pg-dump: pg_get_statisticsobjdef always qualifies the object
+	if (g_target_schema != NULL)
+		stxdef = stripSchemaQualifiers(stxdef, g_target_schema);
+
 	/* Result of pg_get_statisticsobjdef is complete except for semicolon */
 	appendPQExpBuffer(q, "%s;\n", stxdef);
 
@@ -18342,6 +18611,8 @@ dumpStatisticsExt(Archive *fout, const StatsExtInfo *statsextinfo)
 					statsextinfo->dobj.dumpId);
 
 	PQclear(res);
+	if (g_target_schema != NULL)
+		free(stxdef);
 	destroyPQExpBuffer(q);
 	destroyPQExpBuffer(delq);
 	destroyPQExpBuffer(query);
@@ -19423,7 +19694,17 @@ dumpRule(Archive *fout, const RuleInfo *rinfo)
 			pg_fatal("query to get rule \"%s\" for table \"%s\" failed: wrong number of rows returned",
 					 rinfo->dobj.name, tbinfo->dobj.name);
 
-		printfPQExpBuffer(cmd, "%s\n", PQgetvalue(res, 0, 0));
+// rheactor-pg-dump: pg_get_ruledef always qualifies the table
+		if (g_target_schema != NULL)
+		{
+			char	   *ruledef = stripSchemaQualifiers(PQgetvalue(res, 0, 0),
+													   g_target_schema);
+
+			printfPQExpBuffer(cmd, "%s\n", ruledef);
+			free(ruledef);
+		}
+		else
+			printfPQExpBuffer(cmd, "%s\n", PQgetvalue(res, 0, 0));
 
 		PQclear(res);
 	}
